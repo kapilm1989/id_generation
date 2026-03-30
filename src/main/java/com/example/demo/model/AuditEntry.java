@@ -1,11 +1,10 @@
 package com.example.demo.model;
 
-import org.springframework.data.annotation.Id;
-import org.springframework.data.mongodb.core.mapping.Document;
-
 import java.time.Instant;
 
-@Document("party_audit_log")
+/**
+ * DTO representing an audit log entry in the party_audit_log collection.
+ */
 public class AuditEntry {
 
     public enum Outcome {
@@ -13,9 +12,7 @@ public class AuditEntry {
         EXISTING_RETURNED
     }
 
-    @Id
     private String id;
-
     private String partyId;
     private String partyType;
     private String sourceSystem;
@@ -51,9 +48,7 @@ public class AuditEntry {
     public void setSourceSystem(String sourceSystem) { this.sourceSystem = sourceSystem; }
 
     public String getSourceSystemIdentifierId() { return sourceSystemIdentifierId; }
-    public void setSourceSystemIdentifierId(String sourceSystemIdentifierId) {
-        this.sourceSystemIdentifierId = sourceSystemIdentifierId;
-    }
+    public void setSourceSystemIdentifierId(String v) { this.sourceSystemIdentifierId = v; }
 
     public Instant getTimestamp() { return timestamp; }
     public void setTimestamp(Instant timestamp) { this.timestamp = timestamp; }

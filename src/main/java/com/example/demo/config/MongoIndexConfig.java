@@ -1,44 +1,49 @@
 package com.example.demo.config;
 
-import com.example.demo.model.PartyIdCounter;
-import com.example.demo.model.PartyRecord;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.Indexes;
+import org.bson.Document;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.event.EventListener;
-import org.springframework.data.mongodb.core.MongoTemplate;
-import org.springframework.data.mongodb.core.index.CompoundIndexDefinition;
-import org.springframework.data.mongodb.core.index.IndexOperations;
-import org.springframework.data.mongodb.core.index.IndexResolver;
-import org.springframework.data.mongodb.core.index.MongoPersistentEntityIndexResolver;
-import org.springframework.data.mongodb.core.mapping.MongoMappingContext;
 
+/**
+ * Creates MongoDB indexes using the raw driver on application startup.
+ * Replaces the Spring Data MongoDB index resolver approach.
+ */
 @Configuration
 public class MongoIndexConfig {
 
-    private final MongoTemplate mongoTemplate;
-    private final MongoMappingContext mongoMappingContext;
+    private final MongoDatabase mongoDatabase;
 
-    public MongoIndexConfig(MongoTemplate mongoTemplate, MongoMappingContext mongoMappingContext) {
-        this.mongoTemplate = mongoTemplate;
-        this.mongoMappingContext = mongoMappingContext;
+    public MongoIndexConfig(MongoDatabase mongoDatabase) {
+        this.mongoDatabase = mongoDatabase;
     }
 
     @EventListener(ApplicationReadyEvent.class)
     public void initIndexes() {
-        // Unique compound index on party_registry (sourceSystemIdentifierId, sourceSystem) - Req 4.2, 5.3
-        IndexOperations partyOps = mongoTemplate.indexOps(PartyRecord.class);
-        partyOps.ensureIndex(
-            new CompoundIndexDefinition(
-                new org.bson.Document("sourceSystemIdentifierId", 1).append("sourceSystem", 1)
-            ).unique()
+        // party_registry: unique compound index on (sourceSystemIdentifierId, sourceSystem)
+        MongoCollection<Document> partyRegistry = mongoDatabase.getCollection("party_registry");
+        partyRegistry.createIndex(
+                Indexes.compoundIndex(
+                        Indexes.ascending("sourceSystemIdentifierId"),
+                        Indexes.ascending("sourceSystem")
+                ),
+                new IndexOptions().unique(true)
+        );
+        // party_registry: unique index on partyId
+        partyRegistry.createIndex(
+                Indexes.ascending("partyId"),
+                new IndexOptions().unique(true)
         );
 
-        // Resolve and apply annotation-driven indexes (e.g. @Indexed(unique=true) on partyId) - Req 4.3
-        IndexResolver resolver = new MongoPersistentEntityIndexResolver(mongoMappingContext);
-        resolver.resolveIndexFor(PartyRecord.class).forEach(partyOps::ensureIndex);
-
-        // Unique index on party_id_counters.partyType - Req 5.3
-        IndexOperations counterOps = mongoTemplate.indexOps(PartyIdCounter.class);
-        resolver.resolveIndexFor(PartyIdCounter.class).forEach(counterOps::ensureIndex);
+        // party_id_counters: unique index on partyType
+        MongoCollection<Document> counters = mongoDatabase.getCollection("party_id_counters");
+        counters.createIndex(
+                Indexes.ascending("partyType"),
+                new IndexOptions().unique(true)
+        );
     }
 }

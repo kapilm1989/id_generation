@@ -1,18 +1,12 @@
 package com.example.demo.model;
 
-import org.springframework.data.annotation.Id;
-import org.springframework.data.mongodb.core.index.Indexed;
-import org.springframework.data.mongodb.core.mapping.Document;
-
-@Document("party_id_counters")
+/**
+ * DTO representing a per-partyType sequence counter in the party_id_counters collection.
+ */
 public class PartyIdCounter {
 
-    @Id
     private String id;
-
-    @Indexed(unique = true)
     private String partyType;
-
     private long currentValue;
 
     public PartyIdCounter() {}

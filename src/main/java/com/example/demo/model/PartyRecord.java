@@ -1,20 +1,14 @@
 package com.example.demo.model;
 
-import org.springframework.data.annotation.Id;
-import org.springframework.data.mongodb.core.index.Indexed;
-import org.springframework.data.mongodb.core.mapping.Document;
-
 import java.time.Instant;
 
-@Document("party_registry")
+/**
+ * DTO representing a registered party in the party_registry collection.
+ */
 public class PartyRecord {
 
-    @Id
     private String id;
-
-    @Indexed(unique = true)
     private String partyId;
-
     private String partyType;
     private String sourceSystem;
     private String sourceSystemIdentifierId;
@@ -44,9 +38,7 @@ public class PartyRecord {
     public void setSourceSystem(String sourceSystem) { this.sourceSystem = sourceSystem; }
 
     public String getSourceSystemIdentifierId() { return sourceSystemIdentifierId; }
-    public void setSourceSystemIdentifierId(String sourceSystemIdentifierId) {
-        this.sourceSystemIdentifierId = sourceSystemIdentifierId;
-    }
+    public void setSourceSystemIdentifierId(String v) { this.sourceSystemIdentifierId = v; }
 
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }

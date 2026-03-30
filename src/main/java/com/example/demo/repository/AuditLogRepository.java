@@ -1,9 +1,32 @@
 package com.example.demo.repository;
 
 import com.example.demo.model.AuditEntry;
-import org.springframework.data.mongodb.repository.MongoRepository;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Filters;
+import org.bson.Document;
+import org.springframework.stereotype.Repository;
 
-public interface AuditLogRepository extends MongoRepository<AuditEntry, String> {
-    // Append-only: only the inherited save() method is used.
-    // No custom query, update, or delete methods are exposed.
+/**
+ * Raw-driver append-only repository for the party_audit_log collection.
+ */
+@Repository
+public class AuditLogRepository {
+
+    private final MongoCollection<Document> collection;
+
+    public AuditLogRepository(MongoDatabase db) {
+        this.collection = db.getCollection("party_audit_log");
+    }
+
+    /** Appends a new audit entry. Never updates or deletes. */
+    public void save(AuditEntry entry) {
+        collection.insertOne(MongoMapper.toDocument(entry));
+    }
+
+    /** For test verification only. */
+    public long countBySourceSystemIdentifierId(String sourceSystemIdentifierId) {
+        return collection.countDocuments(
+                Filters.eq("sourceSystemIdentifierId", sourceSystemIdentifierId));
+    }
 }

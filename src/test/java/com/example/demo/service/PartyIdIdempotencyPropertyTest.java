@@ -6,10 +6,14 @@ import com.example.demo.generator.SegmentedIdGenerator;
 import com.example.demo.generator.SegmentedIdGeneratorFactory;
 import com.example.demo.model.PartyRecord;
 import com.example.demo.repository.PartyRepository;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
 import net.jqwik.api.*;
 import net.jqwik.api.constraints.IntRange;
 import net.jqwik.api.constraints.NotBlank;
-import org.springframework.data.mongodb.core.MongoTemplate;
+import org.bson.Document;
+import org.mockito.Mockito;
 
 import java.time.Instant;
 import java.util.Optional;
@@ -20,19 +24,12 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 /**
- * Property-based test for Party ID idempotency.
- *
- * P6 – Validates: Requirements 2.1–2.4, 5.6
- *   Calling {@code getOrCreate} N times with the same
- *   {@code (sourceSystemIdentifierId, sourceSystem)} always returns the same {@code partyId}.
+ * P6 – Calling getOrCreate N times with the same inputs always returns the same partyId.
+ * Validates: Requirements 2.1–2.4, 5.6
  */
 class PartyIdIdempotencyPropertyTest {
 
-    /**
-     * P6: Repeated calls to {@code getOrCreate} with the same inputs always return the same partyId.
-     *
-     * <p><b>Validates: Requirements 2.1–2.4, 5.6</b>
-     */
+    @SuppressWarnings("unchecked")
     @Property
     void p6_getOrCreateIsIdempotent(
             @ForAll @NotBlank String sourceSystemIdentifierId,
@@ -40,58 +37,56 @@ class PartyIdIdempotencyPropertyTest {
             @ForAll("partyTypes") String partyType,
             @ForAll @IntRange(min = 2, max = 10) int n
     ) {
-        // --- Set up mocks ---
         PartyRepository partyRepository = mock(PartyRepository.class);
         SegmentedIdGeneratorFactory generatorFactory = mock(SegmentedIdGeneratorFactory.class);
         AuditLogWriter auditLogWriter = mock(AuditLogWriter.class);
-        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+
+        // Mock MongoDatabase + collection for the upsert path
+        MongoCollection<Document> collection = Mockito.mock(MongoCollection.class);
+        MongoDatabase mongoDatabase = Mockito.mock(MongoDatabase.class);
+        when(mongoDatabase.getCollection(anyString())).thenReturn(collection);
 
         SegmentedIdGenerator generator = mock(SegmentedIdGenerator.class);
         when(generatorFactory.getGenerator(partyType)).thenReturn(generator);
         when(generator.nextId()).thenReturn(42L);
 
-        // Holds the PartyRecord created on the first call
         AtomicReference<PartyRecord> storedRecord = new AtomicReference<>();
 
-        // First call: repository returns empty → triggers creation
-        // Subsequent calls: repository returns the stored record
         when(partyRepository.findBySourceSystemIdentifierIdAndSourceSystem(
                 eq(sourceSystemIdentifierId), eq(sourceSystem)))
                 .thenAnswer(inv -> {
-                    PartyRecord record = storedRecord.get();
-                    return record == null ? Optional.empty() : Optional.of(record);
+                    PartyRecord r = storedRecord.get();
+                    return r == null ? Optional.empty() : Optional.of(r);
                 });
 
-        // MongoTemplate.findAndModify returns the newly created record
-        when(mongoTemplate.findAndModify(any(), any(), any(), eq(PartyRecord.class)))
+        char prefix = "INDIVIDUAL".equals(partyType) ? '0' : '9';
+        String partyId = prefix + String.format("%09d", 42L);
+
+        when(collection.findOneAndUpdate(any(org.bson.conversions.Bson.class), any(org.bson.conversions.Bson.class), any(FindOneAndUpdateOptions.class)))
                 .thenAnswer(inv -> {
-                    // Build the expected partyId using the same formatting logic as the service
-                    char prefix = "INDIVIDUAL".equals(partyType) ? '0' : '9';
-                    String partyId = prefix + String.format("%09d", 42L);
                     PartyRecord created = new PartyRecord(
                             partyId, partyType, sourceSystem, sourceSystemIdentifierId, Instant.now());
                     storedRecord.compareAndSet(null, created);
-                    return storedRecord.get();
+                    // Return BSON document representing the record
+                    return new Document("partyId", partyId)
+                            .append("partyType", partyType)
+                            .append("sourceSystem", sourceSystem)
+                            .append("sourceSystemIdentifierId", sourceSystemIdentifierId)
+                            .append("createdAt", Instant.now().toString());
                 });
 
         doNothing().when(auditLogWriter).write(any());
 
         PartyIdService service = new PartyIdService(
-                partyRepository, generatorFactory, auditLogWriter, mongoTemplate);
+                partyRepository, generatorFactory, auditLogWriter, mongoDatabase);
 
         PartyRequest request = new PartyRequest(sourceSystemIdentifierId, sourceSystem, partyType);
 
-        // --- Exercise: call getOrCreate N times ---
         String firstResult = service.getOrCreate(request).partyId();
-
         for (int i = 1; i < n; i++) {
             String result = service.getOrCreate(request).partyId();
-            assertThat(result)
-                    .as("Call %d must return the same partyId as the first call", i + 1)
-                    .isEqualTo(firstResult);
+            assertThat(result).as("Call %d must return the same partyId", i + 1).isEqualTo(firstResult);
         }
-
-        // The generator should only have been called once (on the first call)
         verify(generator, times(1)).nextId();
     }
 

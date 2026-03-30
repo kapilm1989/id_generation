@@ -2,22 +2,25 @@ package com.example.demo.generator;
 
 import com.example.demo.exception.ServiceUnavailableException;
 import com.example.demo.model.PartyIdCounter;
+import com.example.demo.repository.MongoMapper;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.ReturnDocument;
+import com.mongodb.client.model.Updates;
 import jakarta.annotation.PostConstruct;
+import org.bson.Document;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.data.mongodb.core.FindAndModifyOptions;
-import org.springframework.data.mongodb.core.MongoTemplate;
-import org.springframework.data.mongodb.core.query.Criteria;
-import org.springframework.data.mongodb.core.query.Query;
-import org.springframework.data.mongodb.core.query.Update;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Prototype-scoped segment-based ID generator for a single PartyType.
- * One instance is created per PartyType by {@link SegmentedIdGeneratorFactory}.
+ * Segment-based ID generator for a single PartyType.
+ * Uses the raw MongoDB driver for atomic counter increments.
  */
 public class SegmentedIdGenerator {
 
@@ -32,7 +35,7 @@ public class SegmentedIdGenerator {
     private final double prefetchThreshold;
     private final int maxRetries;
     private final long backoffInitialMs;
-    private final MongoTemplate mongoTemplate;
+    private final MongoCollection<Document> countersCollection;
     private final ExecutorService asyncExecutor;
 
     private volatile boolean ready = false;
@@ -42,13 +45,13 @@ public class SegmentedIdGenerator {
                                 double prefetchThreshold,
                                 int maxRetries,
                                 long backoffInitialMs,
-                                MongoTemplate mongoTemplate) {
+                                MongoDatabase mongoDatabase) {
         this.partyType = partyType;
         this.segmentSize = segmentSize;
         this.prefetchThreshold = prefetchThreshold;
         this.maxRetries = maxRetries;
         this.backoffInitialMs = backoffInitialMs;
-        this.mongoTemplate = mongoTemplate;
+        this.countersCollection = mongoDatabase.getCollection("party_id_counters");
         this.asyncExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "prefetch-" + partyType);
             t.setDaemon(true);
@@ -64,55 +67,33 @@ public class SegmentedIdGenerator {
         triggerPrefetch();
     }
 
-    /**
-     * Returns the next available ID from the current segment.
-     *
-     * @throws ServiceUnavailableException if the generator is not yet ready
-     */
     public long nextId() {
         if (!ready) {
             throw new ServiceUnavailableException("ID generator for " + partyType + " is not yet ready");
         }
-
         while (true) {
             long value = currentSegment.nextValue();
             if (value != -1L) {
-                // Check if we should trigger a prefetch
                 if (currentSegment.usedFraction() >= prefetchThreshold && !prefetchInProgress.get()) {
                     triggerPrefetch();
                 }
                 return value;
             }
-            // Segment exhausted — switch to next, then loop back to claim a value
             switchSegment();
         }
     }
 
-    /**
-     * Atomically promotes nextSegment to currentSegment.
-     * Blocks if nextSegment is not yet available.
-     * Re-checks whether the current segment is still exhausted before switching,
-     * since another thread may have already performed the switch.
-     */
     private void switchSegment() {
         boolean needsPrefetch = false;
         synchronized (this) {
-            // Re-check: another thread may have already switched the segment.
-            // usedFraction < 1.0 means values remain in the current segment.
-            if (currentSegment.usedFraction() < 1.0) {
-                return;
-            }
+            if (currentSegment.usedFraction() < 1.0) return;
 
-            // Ensure a prefetch is in flight before we start waiting
             if (!prefetchInProgress.get() && nextSegment == null) {
                 triggerPrefetch();
             }
-
-            // Timed wait loop — avoids blocking forever on a missed notify
             while (nextSegment == null) {
                 try {
                     wait(100);
-                    // Re-trigger if prefetch failed silently and nextSegment is still null
                     if (nextSegment == null && !prefetchInProgress.get()) {
                         triggerPrefetch();
                     }
@@ -121,26 +102,15 @@ public class SegmentedIdGenerator {
                     throw new ServiceUnavailableException("Interrupted while waiting for next segment");
                 }
             }
-
             currentSegment = nextSegment;
             nextSegment = null;
             needsPrefetch = true;
         }
-        // Trigger prefetch OUTSIDE the synchronized block to avoid deadlock:
-        // triggerPrefetch() submits a task that will itself acquire synchronized(this).
-        if (needsPrefetch) {
-            triggerPrefetch();
-        }
+        if (needsPrefetch) triggerPrefetch();
     }
 
-    /**
-     * Triggers an async prefetch of the next segment, guarded by a CAS flag.
-     */
     private void triggerPrefetch() {
-        if (!prefetchInProgress.compareAndSet(false, true)) {
-            return; // already in progress
-        }
-
+        if (!prefetchInProgress.compareAndSet(false, true)) return;
         asyncExecutor.submit(() -> {
             try {
                 Segment fetched = fetchNewSegment();
@@ -150,53 +120,38 @@ public class SegmentedIdGenerator {
                 }
             } catch (Exception e) {
                 log.error("Failed to prefetch next segment for partyType={}", partyType, e);
-                synchronized (this) {
-                    notifyAll();
-                }
+                synchronized (this) { notifyAll(); }
             } finally {
                 prefetchInProgress.set(false);
             }
         });
     }
 
-    /**
-     * Fetches a new segment from MongoDB using an atomic findAndModify with upsert.
-     * Retries with exponential backoff on failure.
-     *
-     * @return the newly reserved Segment
-     * @throws ServiceUnavailableException if all retries are exhausted
-     */
     Segment fetchNewSegment() {
         Exception lastException = null;
-
         for (int attempt = 0; attempt <= maxRetries; attempt++) {
             if (attempt > 0) {
                 long delay = backoffInitialMs * (1L << (attempt - 1));
-                try {
-                    Thread.sleep(delay);
-                } catch (InterruptedException ie) {
+                try { Thread.sleep(delay); }
+                catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     throw new ServiceUnavailableException("Interrupted during backoff for partyType=" + partyType);
                 }
             }
-
             try {
-                Query query = Query.query(Criteria.where("partyType").is(partyType));
-                Update update = new Update().inc("currentValue", segmentSize);
-                FindAndModifyOptions options = FindAndModifyOptions.options().upsert(true).returnNew(true);
-
-                PartyIdCounter counter = mongoTemplate.findAndModify(query, update, options, PartyIdCounter.class);
-
-                if (counter == null) {
-                    throw new ServiceUnavailableException("findAndModify returned null for partyType=" + partyType);
+                Document result = countersCollection.findOneAndUpdate(
+                        Filters.eq("partyType", partyType),
+                        Updates.inc("currentValue", (long) segmentSize),
+                        new FindOneAndUpdateOptions()
+                                .upsert(true)
+                                .returnDocument(ReturnDocument.AFTER)
+                );
+                if (result == null) {
+                    throw new ServiceUnavailableException("findOneAndUpdate returned null for partyType=" + partyType);
                 }
-
+                PartyIdCounter counter = MongoMapper.toPartyIdCounter(result);
                 long newValue = counter.getCurrentValue();
-                long segStart = newValue - segmentSize;
-                long segEnd = newValue;
-
-                return new Segment(segStart, segEnd);
-
+                return new Segment(newValue - segmentSize, newValue);
             } catch (ServiceUnavailableException e) {
                 throw e;
             } catch (Exception e) {
@@ -205,32 +160,18 @@ public class SegmentedIdGenerator {
                         attempt + 1, maxRetries + 1, partyType, e.getMessage());
             }
         }
-
         throw new ServiceUnavailableException(
                 "All " + (maxRetries + 1) + " segment fetch attempts failed for partyType=" + partyType,
                 lastException);
     }
 
-    public String getPartyType() {
-        return partyType;
-    }
+    public String getPartyType() { return partyType; }
+    public boolean isReady() { return ready; }
 
-    public boolean isReady() {
-        return ready;
-    }
-
-    /**
-     * Returns the current segment utilisation fraction, or 0.0 if not ready.
-     */
     public double currentUtilisation() {
         Segment seg = currentSegment;
         return seg != null ? seg.usedFraction() : 0.0;
     }
 
-    /**
-     * Returns true if the next segment is already prefetched and available.
-     */
-    public boolean isNextSegmentReady() {
-        return nextSegment != null;
-    }
+    public boolean isNextSegmentReady() { return nextSegment != null; }
 }
